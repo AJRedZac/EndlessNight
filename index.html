@@ -1,0 +1,296 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Endless Night</title>
+<style>
+  html,body{background:#000;color:#ddd;font-family:system-ui;margin:0}
+  canvas{display:block;margin:0 auto;background:#0b0b12;image-rendering:pixelated}
+  .noscript{max-width:960px;margin:40px auto;padding:8px 12px;background:#1a1a1a;border:1px solid #333}
+</style>
+<noscript><div class="noscript">Este juego requiere JavaScript habilitado.</div></noscript>
+<canvas id="game" width="1280" height="720"></canvas>
+
+<!-- Kontra.js por CDN -->
+<script src="https://cdn.jsdelivr.net/npm/kontra/kontra.min.js"></script>
+
+<script>
+'use strict';
+
+// Importamos utilidades de Kontra y vinculamos el canvas con id="game"
+const { init, GameLoop, Sprite, initKeys, keyPressed, clamp, randInt, initPointer, pointerPressed, getPointer  } = kontra;
+const { canvas, context } = init('game');
+// Asegurar foco del canvas para capturar flechas
+canvas.setAttribute('tabindex', 0);
+canvas.addEventListener('click', () => canvas.focus());
+canvas.focus();
+
+initKeys();
+
+initPointer();                  // habilita el mouse/touch para Kontra
+canvas.setAttribute('tabindex', 0);
+canvas.addEventListener('click', () => canvas.focus());
+canvas.focus();
+
+
+// Evita scroll de la página con flechas/espacio
+window.addEventListener('keydown', (e) => {
+  if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' '].includes(e.code)) {
+    e.preventDefault();
+  }
+});
+
+// Dibuja una barra de vida simple
+function drawBar(x, y, w, h, pct, fg = '#9f84ff', bg = '#2a2a2a') {
+  context.fillStyle = bg; context.fillRect(x, y, w, h);
+  context.fillStyle = fg; context.fillRect(x, y, Math.max(0, w * Math.max(0, Math.min(1, pct))), h);
+  context.strokeStyle = '#444'; context.strokeRect(x-0.5, y-0.5, w+1, h+1);
+}
+
+// Dibuja una cabaña estilizada: cuerpo, techo y puerta
+function drawCabin(cx, cy, w, h) {
+  const x = cx - w/2, y = cy - h/2;
+  // cuerpo
+  context.fillStyle = '#5b4636';
+  context.fillRect(x, y, w, h);
+  // puerta
+  context.fillStyle = '#2d241d';
+  context.fillRect(x + w*0.42, y + h*0.45, w*0.16, h*0.55);
+  // techo
+  context.fillStyle = '#3d2f24';
+  context.beginPath();
+  context.moveTo(cx, y - h*0.45);
+  context.lineTo(x - 6, y + 2);
+  context.lineTo(x + w + 6, y + 2);
+  context.closePath();
+  context.fill();
+}
+
+// Estado del juego: por ahora, solo la cabaña
+const state = {
+    cabin: Sprite({
+        x: (canvas.width)/2,
+        y: (canvas.height)/2,
+        width: 80,
+        height: 60,
+        hp: 200,
+        hpMax: 200,
+        radius: 26,           // nos servirá luego para colisión
+        anchor: { x: 0, y: 0 },
+        render() {
+            drawCabin(0, 0, this.width, this.height);
+        }
+    }),
+    time: 0,
+    running: true,
+    bullets : []
+};
+
+state.player = Sprite({
+    x: state.cabin.x + 80,
+    y: state.cabin.y,
+    width: 1280/64,
+    height: 720/36,
+    color: '#28b83e',
+    anchor: { x: 0.5, y: 0.5 },
+    speed: 250,
+    fireCooldown : 0,
+    fireDelay : 0.25
+});
+
+
+state.enemies = [];
+state.spawnTimer = 0;
+state.spawnInterval = 2.0;
+
+
+function updatePlayer(dt){
+    const p = state.player;
+    let dx = 0, dy = 0;
+    if(keyPressed('left')  || keyPressed('arrowleft')  || keyPressed('a')) dx -= 1;
+    if(keyPressed('right') || keyPressed('arrowright') || keyPressed('d')) dx += 1;
+    if(keyPressed('up')    || keyPressed('arrowup')    || keyPressed('w')) dy -= 1;
+    if(keyPressed('down')  || keyPressed('arrowdown')  || keyPressed('s')) dy += 1;
+    if(dx || dy){
+      const len = Math.hypot(dx, dy) || 1;
+      p.x += (dx/len) * p.speed * dt;
+      p.y += (dy/len) * p.speed * dt;
+    }
+    // límites correctos con anchor 0.5
+    const marginX = p.width  * 0.5;
+    const marginY = p.height * 0.5;
+};
+
+function spawnEnemy(){
+    // nace en un borde y camina hacia la cabaña
+    console.log('spawn enemy:start');
+    const side = randInt(0, 3);
+    let x, y;
+    if (side === 0)      { x = -10;                 y = randInt(0, canvas.height); }
+    else if (side === 1) { x = canvas.width + 10;   y = randInt(0, canvas.height); }
+    else if (side === 2) { x = randInt(0, canvas.width); y = -10; }
+    else                 { x = randInt(0, canvas.width); y = canvas.height + 10; }
+
+    const enemy = Sprite({
+        x, y,
+        width: 1280/64,
+        height: 720/36,
+        color: '#b82828',
+        anchor: { x:0.5, y:0.5 },
+        speed: 70 + randInt(0, 25),
+        radius: 8
+    });
+    state.enemies.push(enemy);
+}
+
+function updateEnemies(dt){
+    const cabin = state.cabin;
+    for (let i = state.enemies.length - 1; i >= 0; i--){
+        const e = state.enemies[i];
+        const vx = cabin.x - e.x;
+        const vy = cabin.y - e.y;
+        const d  = Math.hypot(vx, vy) || 1;
+        e.x += (vx / d) * e.speed * dt;
+        e.y += (vy / d) * e.speed * dt;
+        
+        // colisión simple por radios
+        const collides = d <= ((e.radius ?? 8) + (cabin.radius ?? 26));
+        if (collides) {
+            cabin.hp -= 25 * dt; // daño por segundo
+            if (cabin.hp <= 0) {
+                cabin.hp = 0;
+                state.running = false; // congelaremos lógica de spawn
+            }
+        }
+    }
+}
+
+function spawnBulletAt(targetX, targetY){
+  const p = state.player;
+  const dx = targetX - p.x;
+  const dy = targetY - p.y;
+  const len = Math.hypot(dx, dy) || 1;
+
+  const speed = 500;
+  const off   = 14; // que salga un poco frente al jugador
+  const ux = dx / len, uy = dy / len;
+
+  const b = Sprite({
+    x: p.x + ux * off,
+    y: p.y + uy * off,
+    width: 8,
+    height: 8,
+    color: '#f5f2a7',
+    anchor: { x: 0.5, y: 0.5 },
+    vx: ux * speed,
+    vy: uy * speed,
+    ttl: 2,                       // vida máxima de la bala, en segundos
+    update(dt){
+      this.x += this.vx * dt;
+      this.y += this.vy * dt;
+      this.ttl -= dt;
+    }
+  });
+  state.bullets.push(b);
+}
+
+function updateBullets(dt){
+    // mover y limpiar
+    for (let i = state.bullets.length - 1; i >= 0; i--){
+        const b = state.bullets[i];
+        b.update(dt);
+
+        const fuera = b.ttl <= 0 ||
+            b.x < -10 || b.x > 1280 + 10 ||
+            b.y < -10 || b.y > 720 + 10;
+
+        let colisiono = false;
+
+        // choque bala-enemigo
+        for (let j = state.enemies.length - 1; j >= 0; j--){
+            const e = state.enemies[j];
+            const dx = e.x - b.x, dy = e.y - b.y;
+            const dist = Math.hypot(dx, dy);
+            const rsum = (e.radius ?? 8) + 4; // bala ~ radio 4
+            
+            if (dist <= rsum){
+              // enemigo muere al impacto en el MVP
+              state.enemies.splice(j, 1);
+              colisiono = true;
+              break;
+            }
+        }
+
+        if (fuera ){
+            console.log('bala fuera ');
+            state.bullets.splice(i, 1);
+        }
+        if (colisiono ){
+            console.log('colision');
+            state.bullets.splice(i, 1);
+        }
+    }
+}
+
+
+// Bucle del juego: por ahora solo limpia y pinta un fondo y una etiqueta
+const loop = GameLoop({
+    update(dt) {
+        state.time += dt;
+        if (state.player.fireCooldown > 0) state.player.fireCooldown -= dt;
+
+        updatePlayer(dt);
+
+        if (state.running){
+            // spawn de enemigos
+            state.spawnTimer += dt;
+            if (state.spawnTimer >= state.spawnInterval){
+                state.spawnTimer = 0;
+                spawnEnemy();
+                state.spawnInterval = Math.max(0.8, state.spawnInterval - 0.02);
+            }
+        
+          // disparo con clic izquierdo hacia el cursor
+        if (pointerPressed('left')){
+            const { x: mx, y: my } = getPointer();   // coords relativas al canvas
+            if (state.player.fireCooldown <= 0){
+                spawnBulletAt(mx, my);
+                state.player.fireCooldown = state.player.fireDelay;
+            }
+         }
+        
+            updateEnemies(dt);
+            updateBullets(dt);
+        }
+    },
+
+    render() {
+        // Fondo
+        context.fillStyle = '#0b0b12';
+        context.fillRect(0, 0, canvas.width, canvas.height);
+
+        // Texto base
+        context.fillStyle = '#b7b7b7';
+        context.font = '16px system-ui';
+        context.fillText('Time: ' + state.time.toFixed(1) + ' s', 20, 50);
+
+        // Cabaña
+        state.cabin.render();
+        state.player.render();
+        state.bullets.forEach(b => b.render());
+        state.enemies.forEach(e => e.render());
+        // UI
+        drawBar(20, 20, 260, 10, state.cabin.hp / state.cabin.hpMax);
+        context.fillText('Cabin', 22, 18);
+        if (!state.running){
+            context.fillStyle = '#eee';
+            context.textAlign = 'center';
+            context.font = '64px system-ui';
+            context.fillText('Tu cabaña ha caído', canvas.width/2, canvas.height/2);
+            context.textAlign = 'start';
+        }
+    }
+});
+
+
+// Arrancamos
+loop.start();
+</script>
